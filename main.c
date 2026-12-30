@@ -20,7 +20,7 @@ static const Range ranges[NRANGE] = {
     {"1H", 60}, {"4H", 240}, {"1D", 1440}, {"1W", 10080}
 };
 
-enum { KRAKEN, COINBASE, BITSTAMP, GEMINI, KALSHI, NSRC };
+enum { KRAKEN, COINBASE, BITSTAMP, GEMINI, KALSHI, BOOK, NSRC };
 #define MAXM 512
 
 /* Shared between the screen loop and the network thread, guarded by lock. */
@@ -31,16 +31,21 @@ static Market mkts[MAXM];
 static int nmkts, hourly = 0, shift = 0; /* shift: strikes away from the nearest */
 static double estimate, avg60_sum;
 static int nquotes, avg60_n;
-static long long clock_skew; /* real UTC minus the 3DS clock */
+static long long clock_skew; /* real UTC minus the 3DS clock, in ms */
+static char book_ticker[48];
+static double book_yes, book_no;
+static u64 book_at;
 static int up[NSRC], rejects[NSRC];
 static char last_err[96] = "";
 static char status[128] = "Loading...";
 static volatile int quit, refresh_now;
 static u32 *socbuf;
 
-static const char *names[NSRC] = {"Kraken", "Coinbase", "Bitstamp", "Gemini", "Kalshi"};
+static const char *names[NSRC] = {"Kraken", "Coinbase", "Bitstamp", "Gemini", "Kalshi", "Kalshi book"};
 
-static long long utc_now(void) { return (long long)time(NULL) + clock_skew; }
+static long long utc_now(void) {
+    return clock_skew ? ((long long)osGetTime() + clock_skew) / 1000 : (long long)time(NULL);
+}
 
 typedef struct { char *p; size_t n; } Buf;
 static size_t on_data(void *d, size_t s, size_t m, void *u) {
@@ -58,7 +63,9 @@ static size_t on_header(char *d, size_t s, size_t n, void *u) {
         char tmp[64];
         memcpy(tmp, d + 5, len - 5); tmp[len - 5] = 0;
         time_t t = curl_getdate(tmp, NULL);
-        if (t > 0) clock_skew = (long long)t - (long long)time(NULL);
+        /* Cached or slow replies carry old dates, so only ever move forward. */
+        long long skew = (long long)t * 1000 - (long long)osGetTime();
+        if (t > 0 && (!clock_skew || skew > clock_skew)) clock_skew = skew;
     }
     return len;
 }
@@ -72,6 +79,8 @@ static void reject(int i, const char *why) {
     rejects[i]++;
     snprintf(last_err, sizeof last_err, "%s %s: %.50s", at, names[i], why);
 }
+
+static const Market *picked(void);
 
 /* Every source runs on its own schedule, so a slow one never holds up the rest. */
 static void network(void *arg) {
@@ -88,13 +97,13 @@ static void network(void *arg) {
     };
     for (int i = 0; i < NSRC; i++) {
         h[i] = curl_easy_init();
-        curl_easy_setopt(h[i], CURLOPT_USERAGENT, "3ds-btc-ticker/1.3");
+        curl_easy_setopt(h[i], CURLOPT_USERAGENT, "3ds-btc-ticker/1.4");
         curl_easy_setopt(h[i], CURLOPT_CAINFO, "romfs:/cacert.pem");
-        curl_easy_setopt(h[i], CURLOPT_TIMEOUT, 6L);
+        curl_easy_setopt(h[i], CURLOPT_TIMEOUT, i >= KALSHI ? 3L : 6L);
         curl_easy_setopt(h[i], CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(h[i], CURLOPT_WRITEFUNCTION, on_data);
         curl_easy_setopt(h[i], CURLOPT_WRITEDATA, &buf[i]);
-        curl_easy_setopt(h[i], CURLOPT_HEADERFUNCTION, on_header);
+        if (i == KRAKEN || i >= KALSHI) curl_easy_setopt(h[i], CURLOPT_HEADERFUNCTION, on_header);
         if (quote_url[i]) curl_easy_setopt(h[i], CURLOPT_URL, quote_url[i]);
     }
 
@@ -103,10 +112,11 @@ static void network(void *arg) {
     int have = -1;              /* which range view[] currently holds */
     int sent_range = 0, sent_hourly = 0;
     long long sent_since = 0;
+    char sent_ticker[48] = "";
 
     while (!quit) {
         u64 now_ms = osGetTime();
-        if (refresh_now) { due[KRAKEN] = due[KALSHI] = 0; refresh_now = 0; }
+        if (refresh_now) { due[KRAKEN] = due[KALSHI] = due[BOOK] = 0; refresh_now = 0; }
 
         for (int i = 0; i < NSRC; i++) {
             if (busy[i] || now_ms < due[i]) continue;
@@ -131,6 +141,13 @@ static void network(void *arg) {
                 else
                     snprintf(url, sizeof url, "https://api.elections.kalshi.com/trade-api/v2/markets"
                         "?series_ticker=KXBTC15M&status=open&limit=5");
+                curl_easy_setopt(h[i], CURLOPT_URL, url);
+            } else if (i == BOOK) {
+                const Market *mk = picked();
+                if (!mk || !mk->ticker[0]) { LightLock_Unlock(&lock); continue; }
+                snprintf(sent_ticker, sizeof sent_ticker, "%s", mk->ticker);
+                snprintf(url, sizeof url, "https://api.elections.kalshi.com/trade-api/v2/markets/"
+                    "%s/orderbook", sent_ticker);
                 curl_easy_setopt(h[i], CURLOPT_URL, url);
             }
             LightLock_Unlock(&lock);
@@ -158,7 +175,7 @@ static void network(void *arg) {
             const char *body = buf[i].p ? buf[i].p : "";
             char err[96] = "";
             int ok = 0, n = 0;
-            double q = 0;
+            double q = 0, yb = 0, nb = 0;
 
             if (result != CURLE_OK)
                 snprintf(err, sizeof err, "%s", curl_easy_strerror(result));
@@ -168,6 +185,8 @@ static void network(void *arg) {
                 ok = (n = parse_ohlc(body, got, SHOWN, err, sizeof err)) > 0;
             else if (i == KALSHI)
                 ok = (n = parse_markets(body, utc_now(), gotm, MAXM)) >= 0;
+            else if (i == BOOK)
+                ok = parse_book(body, &yb, &nb);
             else
                 ok = (q = parse_quote(body)) > 0;
             if (!ok && !err[0]) snprintf(err, sizeof err, "Bad reply");
@@ -175,7 +194,8 @@ static void network(void *arg) {
             buf[i] = (Buf){0};
 
             LightLock_Lock(&lock);
-            if (ok) up[i] = 1; else reject(i, err);
+            if (ok) up[i == BOOK ? KALSHI : i] = 1;
+            else { reject(i, err); if (i == BOOK) up[KALSHI] = -1; }
             if (i == KRAKEN) {
                 if (ok && sent_range == range && (!sent_since || nview)) {
                     if (!sent_since) nview = 0;
@@ -192,12 +212,26 @@ static void network(void *arg) {
             } else if (i == KALSHI && ok && sent_hourly == hourly) {
                 memcpy(mkts, gotm, n * sizeof *gotm);
                 nmkts = n;
+            } else if (i == BOOK && ok) {
+                memcpy(book_ticker, sent_ticker, sizeof book_ticker);
+                book_yes = yb; book_no = nb;
+                book_at = sent_at[i];
             }
-            if (i != KALSHI && ok && q > 0) { quote[i] = q; quote_at[i] = osGetTime(); }
+            if (i < KALSHI && ok && q > 0) { quote[i] = q; quote_at[i] = osGetTime(); }
             LightLock_Unlock(&lock);
 
-            /* Once a second; back off a source that refused us. The hourly ladder is big. */
-            u64 wait = !ok ? 5000 : (i == KALSHI && sent_hourly) ? 3000 : 1000;
+            /* Orderbook (Up/Down) twice a second; the market list only supplies the
+             * target and ticker. Back off if refused, but retry timeouts quickly. */
+            u64 wait = 1000;
+            if (i == BOOK) wait = 500;
+            if (i == KALSHI) {
+                const Market *mk;
+                LightLock_Lock(&lock);
+                mk = picked();
+                wait = !mk || mk->strike <= 0 ? 1000 : sent_hourly ? 10000 : 5000;
+                LightLock_Unlock(&lock);
+            }
+            if (!ok) wait = code >= 400 ? 5000 : 1000;
             due[i] = sent_at[i] + wait;
         }
 
@@ -281,7 +315,7 @@ static void draw_top(void) {
         text(330, 22, 0.8f, left <= 60 ? red : white, s);
         if (mk->strike > 0) {
             double d = price - mk->strike;
-            snprintf(s, sizeof s, "%+.0f", d);
+            snprintf(s, sizeof s, "%+.2f", d);
             text(225, 24, 0.75f, d >= 0 ? green : red, s);
         }
     }
@@ -318,7 +352,7 @@ static void draw_top(void) {
         u32 yellow = C2D_Color32(255, 215, 60, 255);
         for (float x = x0; x < x0 + w; x += 10)
             C2D_DrawRectSolid(x, Y(target), 0, 6, 1.5f, yellow);
-        snprintf(s, sizeof s, "%.0f", target);
+        snprintf(s, sizeof s, "%.2f", target);
         text(x0 + 2, Y(target) - 12, 0.4f, yellow, s);
     }
     #undef Y
@@ -343,15 +377,19 @@ static void draw_bottom(void) {
     if (mk && mk->strike > 0) {
         snprintf(s, sizeof s, "%s $%.2f", hourly ? "Strike" : "Target", mk->strike);
         text(10, 114, 0.55f, white, s);
-        /* Up costs the Yes ask; Down costs the No ask, which is 1 - Yes bid. */
-        if (mk->yes_ask > 0 && mk->yes_ask < 1)
-            snprintf(s, sizeof s, "Up %.1fc", mk->yes_ask * 100);
+        /* Up costs 1 - best No bid; Down costs 1 - best Yes bid. Prefer the live book. */
+        int live = !strcmp(book_ticker, mk->ticker) && osGetTime() - book_at < 5000;
+        double upc = live ? (book_no > 0 ? 1 - book_no : 0) : mk->yes_ask;
+        double yb = live ? book_yes : mk->yes_bid;
+        if (upc > 0 && upc < 1) snprintf(s, sizeof s, "Up %.1fc", upc * 100);
         else snprintf(s, sizeof s, "Up --");
         text(10, 132, 0.6f, green, s);
-        if (mk->yes_bid > 0 && mk->yes_bid < 1)
-            snprintf(s, sizeof s, "Down %.1fc", (1 - mk->yes_bid) * 100);
+        if (yb > 0 && yb < 1) snprintf(s, sizeof s, "Down %.1fc", (1 - yb) * 100);
         else snprintf(s, sizeof s, "Down --");
-        text(165, 132, 0.6f, red, s);
+        text(130, 132, 0.6f, red, s);
+        if (live) snprintf(s, sizeof s, "%.1fs old", (osGetTime() - book_at) / 1000.0);
+        else snprintf(s, sizeof s, "delayed");
+        text(255, 135, 0.45f, grey, s);
     } else {
         text(10, 114, 0.55f, grey, "Waiting for Kalshi market...");
     }
@@ -360,13 +398,13 @@ static void draw_bottom(void) {
         text(10, 150, 0.5f, C2D_Color32(255, 215, 60, 255), s);
     }
 
-    for (int i = 0; i < NSRC; i++) {
+    for (int i = 0; i <= KALSHI; i++) {
         int x = 8 + i * 63;
         C2D_DrawRectSolid(x, 173, 0, 7, 7, up[i] > 0 ? green : up[i] < 0 ? red : grey);
         text(x + 10, 170, 0.38f, grey, names[i]);
     }
     snprintf(s, sizeof s, "Rejected: Kraken %d, others %d", rejects[KRAKEN],
-             rejects[1] + rejects[2] + rejects[3] + rejects[4]);
+             rejects[1] + rejects[2] + rejects[3] + rejects[4] + rejects[5]);
     text(10, 186, 0.42f, rejects[KRAKEN] ? red : grey, s);
     text(10, 200, 0.4f, grey, last_err);
     text(10, 224, 0.38f, grey, "L/R frame  A market  Up/Down strike  Y refresh");

@@ -90,9 +90,12 @@ int parse_markets(const char *json, long long now, Market *out, int max) {
     json_array_foreach(list, i, m) {
         long long c = utc_seconds(json_string_value(json_object_get(m, "close_time")));
         if (!soonest || c != soonest || n == max) continue;
-        out[n++] = (Market){ val(json_object_get(m, "floor_strike")),
+        const char *tk = json_string_value(json_object_get(m, "ticker"));
+        out[n] = (Market){ val(json_object_get(m, "floor_strike")),
                              val(json_object_get(m, "yes_bid_dollars")),
-                             val(json_object_get(m, "yes_ask_dollars")), c };
+                             val(json_object_get(m, "yes_ask_dollars")), c, "" };
+        snprintf(out[n].ticker, sizeof out[n].ticker, "%s", tk ? tk : "");
+        n++;
     }
     json_decref(root);
     qsort(out, n, sizeof *out, by_strike);
@@ -108,4 +111,26 @@ double median(double *v, int n) {
     if (n < 1) return 0;
     qsort(v, n, sizeof *v, by_value);
     return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+}
+
+static double best_price(json_t *side) {
+    double best = 0;
+    size_t i;
+    json_t *level;
+    json_array_foreach(side, i, level) {
+        double p = val(json_array_get(level, 0));
+        if (p > best) best = p;
+    }
+    return best;
+}
+
+int parse_book(const char *json, double *yes_bid, double *no_bid) {
+    json_error_t je;
+    json_t *root = json_loads(json, 0, &je);
+    json_t *book = json_object_get(root, "orderbook_fp");
+    if (!json_is_object(book)) { json_decref(root); return 0; }
+    *yes_bid = best_price(json_object_get(book, "yes_dollars"));
+    *no_bid = best_price(json_object_get(book, "no_dollars"));
+    json_decref(root);
+    return 1;
 }
