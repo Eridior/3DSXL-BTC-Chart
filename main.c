@@ -73,12 +73,14 @@ static void reject(int i, const char *why) {
     snprintf(last_err, sizeof last_err, "%s %s: %.50s", at, names[i], why);
 }
 
+/* Every source runs on its own schedule, so a slow one never holds up the rest. */
 static void network(void *arg) {
     CURLM *multi = curl_multi_init();
     CURL *h[NSRC];
-    Buf buf[NSRC];
-    CURLcode result[NSRC];
-    u64 due[NSRC] = {0};
+    Buf buf[NSRC] = {{0}};
+    int busy[NSRC] = {0};
+    u64 due[NSRC] = {0}, sent_at[NSRC] = {0}, quote_at[4] = {0};
+    double quote[4] = {0};
     static const char *quote_url[NSRC] = {
         [COINBASE] = "https://api.exchange.coinbase.com/products/BTC-USD/ticker",
         [BITSTAMP] = "https://www.bitstamp.net/api/v2/ticker/btcusd/",
@@ -86,7 +88,7 @@ static void network(void *arg) {
     };
     for (int i = 0; i < NSRC; i++) {
         h[i] = curl_easy_init();
-        curl_easy_setopt(h[i], CURLOPT_USERAGENT, "3ds-btc-ticker/1.2");
+        curl_easy_setopt(h[i], CURLOPT_USERAGENT, "3ds-btc-ticker/1.3");
         curl_easy_setopt(h[i], CURLOPT_CAINFO, "romfs:/cacert.pem");
         curl_easy_setopt(h[i], CURLOPT_TIMEOUT, 6L);
         curl_easy_setopt(h[i], CURLOPT_NOSIGNAL, 1L);
@@ -98,62 +100,59 @@ static void network(void *arg) {
 
     static Candle got[SHOWN];
     static Market gotm[MAXM];
-    int have = -1;          /* which range view[] currently holds */
-    int market_kind = -1;   /* which Kalshi market mkts[] holds */
-    long long avg_close = 0, avg_last = 0;
+    int have = -1;              /* which range view[] currently holds */
+    int sent_range = 0, sent_hourly = 0;
+    long long sent_since = 0;
 
     while (!quit) {
-        u64 start = osGetTime();
-        if (refresh_now) { memset(due, 0, sizeof due); refresh_now = 0; }
+        u64 now_ms = osGetTime();
+        if (refresh_now) { due[KRAKEN] = due[KALSHI] = 0; refresh_now = 0; }
 
-        LightLock_Lock(&lock);
-        int r = range, hr = hourly;
-        long long since = (have == r && nview)
-            ? view[nview - 1].t - ranges[r].interval * 60LL : 0;
-        LightLock_Unlock(&lock);
-        if (hr != market_kind) { due[KALSHI] = 0; market_kind = hr; }
-
-        char url[220];
-        int len = snprintf(url, sizeof url,
-            "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=%d", ranges[r].interval);
-        if (since) snprintf(url + len, sizeof url - len, "&since=%lld", since);
-        curl_easy_setopt(h[KRAKEN], CURLOPT_URL, url);
-        char kurl[220];
-        long long now = utc_now();
-        if (hr)
-            snprintf(kurl, sizeof kurl, "https://api.elections.kalshi.com/trade-api/v2/markets"
-                "?series_ticker=KXBTCD&limit=500&min_close_ts=%lld&max_close_ts=%lld", now, now + 3660);
-        else
-            snprintf(kurl, sizeof kurl, "https://api.elections.kalshi.com/trade-api/v2/markets"
-                "?series_ticker=KXBTC15M&status=open&limit=5");
-        curl_easy_setopt(h[KALSHI], CURLOPT_URL, kurl);
-
-        int sent[NSRC] = {0};
         for (int i = 0; i < NSRC; i++) {
-            if (start < due[i]) continue;
+            if (busy[i] || now_ms < due[i]) continue;
+            char url[220];
+            LightLock_Lock(&lock);
+            if (i == KRAKEN) {
+                sent_range = range;
+                sent_since = (have == range && nview)
+                    ? view[nview - 1].t - ranges[range].interval * 60LL : 0;
+                int len = snprintf(url, sizeof url,
+                    "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=%d",
+                    ranges[range].interval);
+                if (sent_since) snprintf(url + len, sizeof url - len, "&since=%lld", sent_since);
+                curl_easy_setopt(h[i], CURLOPT_URL, url);
+            } else if (i == KALSHI) {
+                sent_hourly = hourly;
+                long long now = utc_now();
+                if (hourly)
+                    snprintf(url, sizeof url, "https://api.elections.kalshi.com/trade-api/v2/markets"
+                        "?series_ticker=KXBTCD&limit=500&min_close_ts=%lld&max_close_ts=%lld",
+                        now, now + 3660);
+                else
+                    snprintf(url, sizeof url, "https://api.elections.kalshi.com/trade-api/v2/markets"
+                        "?series_ticker=KXBTC15M&status=open&limit=5");
+                curl_easy_setopt(h[i], CURLOPT_URL, url);
+            }
+            LightLock_Unlock(&lock);
             buf[i] = (Buf){0};
-            result[i] = CURLE_OPERATION_TIMEDOUT;
             curl_multi_add_handle(multi, h[i]);
-            sent[i] = 1;
+            busy[i] = 1;
+            sent_at[i] = now_ms;
         }
-        int running = 1;
-        while (running && !quit) {
-            if (curl_multi_perform(multi, &running) != CURLM_OK) break;
-            if (running) curl_multi_wait(multi, NULL, 0, 50, NULL);
-            svcSleepThread(5000000);
-        }
+
+        int running = 0;
+        curl_multi_perform(multi, &running);
+
         CURLMsg *msg;
         int left;
-        while ((msg = curl_multi_info_read(multi, &left)))
-            if (msg->msg == CURLMSG_DONE)
-                for (int i = 0; i < NSRC; i++)
-                    if (msg->easy_handle == h[i]) result[i] = msg->data.result;
+        while ((msg = curl_multi_info_read(multi, &left))) {
+            if (msg->msg != CURLMSG_DONE) continue;
+            int i = 0;
+            while (i < NSRC - 1 && msg->easy_handle != h[i]) i++;
+            CURLcode result = msg->data.result;
+            curl_multi_remove_handle(multi, h[i]); /* msg is invalid after this */
+            busy[i] = 0;
 
-        double quotes[4];
-        int nq = 0;
-        for (int i = 0; i < NSRC; i++) {
-            if (!sent[i]) continue;
-            curl_multi_remove_handle(multi, h[i]);
             long code = 0;
             curl_easy_getinfo(h[i], CURLINFO_RESPONSE_CODE, &code);
             const char *body = buf[i].p ? buf[i].p : "";
@@ -161,8 +160,8 @@ static void network(void *arg) {
             int ok = 0, n = 0;
             double q = 0;
 
-            if (result[i] != CURLE_OK)
-                snprintf(err, sizeof err, "%s", curl_easy_strerror(result[i]));
+            if (result != CURLE_OK)
+                snprintf(err, sizeof err, "%s", curl_easy_strerror(result));
             else if (code >= 400)
                 snprintf(err, sizeof err, "HTTP %ld%s", code, code == 429 ? " rate limit" : "");
             else if (i == KRAKEN)
@@ -173,16 +172,16 @@ static void network(void *arg) {
                 ok = (q = parse_quote(body)) > 0;
             if (!ok && !err[0]) snprintf(err, sizeof err, "Bad reply");
             free(buf[i].p);
-            if (quit) continue;
+            buf[i] = (Buf){0};
 
             LightLock_Lock(&lock);
             if (ok) up[i] = 1; else reject(i, err);
             if (i == KRAKEN) {
-                if (ok && r == range && (!since || nview)) {
-                    if (!since) nview = 0;
+                if (ok && sent_range == range && (!sent_since || nview)) {
+                    if (!sent_since) nview = 0;
                     nview = merge(view, nview, SHOWN, got, n);
-                    have = r;
-                    quotes[nq++] = got[n - 1].c;
+                    have = range;
+                    q = got[n - 1].c;
                     time_t t = time(NULL);
                     strftime(status, sizeof status, "Live  %H:%M:%S", localtime(&t));
                 } else if (!ok) {
@@ -190,37 +189,50 @@ static void network(void *arg) {
                 } else {
                     have = -1;
                 }
-            } else if (i == KALSHI) {
-                if (ok && hr == hourly) {
-                    memcpy(mkts, gotm, n * sizeof *gotm);
-                    nmkts = n;
-                }
-            } else if (ok) {
-                quotes[nq++] = q;
+            } else if (i == KALSHI && ok && sent_hourly == hourly) {
+                memcpy(mkts, gotm, n * sizeof *gotm);
+                nmkts = n;
             }
+            if (i != KALSHI && ok && q > 0) { quote[i] = q; quote_at[i] = osGetTime(); }
             LightLock_Unlock(&lock);
 
-            /* Back off a source that refused us; the hourly ladder is big, so fetch it less. */
-            u64 wait = !ok ? 5000 : i != KALSHI ? 1000 : hr ? 10000 : 2000;
-            due[i] = start + wait;
+            /* Once a second; back off a source that refused us. The hourly ladder is big. */
+            u64 wait = !ok ? 5000 : (i == KALSHI && sent_hourly) ? 3000 : 1000;
+            due[i] = sent_at[i] + wait;
         }
 
+        /* Estimate from whatever answered in the last 5 seconds. */
+        double fresh[4];
+        int nq = 0;
+        for (int i = 0; i < 4; i++)
+            if (quote_at[i] && osGetTime() - quote_at[i] < 5000) fresh[nq++] = quote[i];
         LightLock_Lock(&lock);
-        if (nq) { estimate = median(quotes, nq); nquotes = nq; }
-        else nquotes = 0;
-        /* Running average over the final minute, one sample a second, like settlement. */
-        long long close = nmkts ? mkts[0].close : 0, t = utc_now();
-        if (close != avg_close) { avg_close = close; avg60_sum = 0; avg60_n = 0; }
-        if (nq && close && t >= close - 60 && t < close && t != avg_last) {
-            avg60_sum += estimate; avg60_n++; avg_last = t;
-        }
+        if (nq) estimate = median(fresh, nq);
+        nquotes = nq;
         LightLock_Unlock(&lock);
 
-        for (s64 w = 1000 - (s64)(osGetTime() - start); w > 0 && !quit && !refresh_now; w -= 50)
-            svcSleepThread(50000000);
+        if (running) curl_multi_wait(multi, NULL, 0, 20, NULL);
+        svcSleepThread(10000000);
     }
-    for (int i = 0; i < NSRC; i++) curl_easy_cleanup(h[i]);
+    for (int i = 0; i < NSRC; i++) {
+        if (busy[i]) curl_multi_remove_handle(multi, h[i]);
+        free(buf[i].p);
+        curl_easy_cleanup(h[i]);
+    }
     curl_multi_cleanup(multi);
+}
+
+/* One sample for each second of the final minute. Runs in the screen loop,
+ * so a slow request can't make it skip. */
+static void sample_average(void) {
+    static long long close = 0, last = 0;
+    LightLock_Lock(&lock);
+    long long c = nmkts ? mkts[0].close : 0, t = utc_now();
+    if (c && c != close && t < c) { close = c; last = 0; avg60_sum = 0; avg60_n = 0; }
+    if (nquotes && close && t >= close - 60 && t < close && t != last) {
+        avg60_sum += estimate; avg60_n++; last = t;
+    }
+    LightLock_Unlock(&lock);
 }
 
 static C2D_TextBuf tbuf;
@@ -331,8 +343,15 @@ static void draw_bottom(void) {
     if (mk && mk->strike > 0) {
         snprintf(s, sizeof s, "%s $%.2f", hourly ? "Strike" : "Target", mk->strike);
         text(10, 114, 0.55f, white, s);
-        snprintf(s, sizeof s, "Yes bid %.0fc   ask %.0fc", mk->yes_bid * 100, mk->yes_ask * 100);
-        text(10, 132, 0.55f, white, s);
+        /* Up costs the Yes ask; Down costs the No ask, which is 1 - Yes bid. */
+        if (mk->yes_ask > 0 && mk->yes_ask < 1)
+            snprintf(s, sizeof s, "Up %.1fc", mk->yes_ask * 100);
+        else snprintf(s, sizeof s, "Up --");
+        text(10, 132, 0.6f, green, s);
+        if (mk->yes_bid > 0 && mk->yes_bid < 1)
+            snprintf(s, sizeof s, "Down %.1fc", (1 - mk->yes_bid) * 100);
+        else snprintf(s, sizeof s, "Down --");
+        text(165, 132, 0.6f, red, s);
     } else {
         text(10, 114, 0.55f, grey, "Waiting for Kalshi market...");
     }
@@ -421,6 +440,7 @@ int main(void) {
             LightLock_Unlock(&lock);
             refresh_now = 1;
         }
+        sample_average();
         frame(top, bot);
     }
 
