@@ -15,4 +15,6 @@ int parse_markets(const char *json, long long now, Market *out, int max);
 long long utc_seconds(const char *s);
 double median(double *v, int n);
 /* Best (highest) Yes and No bids in a Kalshi orderbook reply; 0 if a side is empty. */
+/* Results of the newest `max` finished markets, oldest first: 'U' or 'D'. Returns count, -1 on error. */
+int parse_past(const char *json, char *out, int max);
 int parse_book(const char *json, double *yes_bid, double *no_bid);

@@ -134,3 +134,30 @@ int parse_book(const char *json, double *yes_bid, double *no_bid) {
     json_decref(root);
     return 1;
 }
+
+typedef struct { long long close; char dir; } Result;
+static int newest_first(const void *a, const void *b) {
+    long long x = ((const Result *)a)->close, y = ((const Result *)b)->close;
+    return (y > x) - (y < x);
+}
+
+int parse_past(const char *json, char *out, int max) {
+    json_error_t je;
+    json_t *root = json_loads(json, 0, &je);
+    json_t *list = json_object_get(root, "markets"), *m;
+    if (!json_is_array(list)) { json_decref(root); return -1; }
+    Result r[32];
+    int n = 0;
+    size_t i;
+    json_array_foreach(list, i, m) {
+        const char *res = json_string_value(json_object_get(m, "result"));
+        if (n == 32 || !res || (strcmp(res, "yes") && strcmp(res, "no"))) continue;
+        r[n++] = (Result){ utc_seconds(json_string_value(json_object_get(m, "close_time"))),
+                           res[0] == 'y' ? 'U' : 'D' };
+    }
+    json_decref(root);
+    qsort(r, n, sizeof *r, newest_first);
+    if (n > max) n = max;
+    for (int k = 0; k < n; k++) out[k] = r[n - 1 - k].dir;
+    return n;
+}
